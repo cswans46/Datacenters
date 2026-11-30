@@ -44,6 +44,12 @@ REM 2023-24 India IOT with an AI-DC sector. dc_sector_map.csv must map IND
 REM to IND_62T63. Comment out to run without the split.
 set "india_split=--split-india-iot "%DATA_DIR%\IOT_2023-24_RAS.xlsx""
 
+REM Electricity split by generating technology for every ICIO country (GTAP 12
+REM Power, method of cswans46/baltic; docs\methodology.md section 4d). Needs the
+REM GAMS Python API. Behind-the-meter gas is then bought from GasBL/GasP.
+set "elec_split=--split-electricity-gtap "GDX12aPower23\GSDFDAT.GDX""
+@REM set "elec_split=--split-electricity-gtap "GDX12aPower23\GSDFDAT.GDX" --gams-system-dir "C:\GAMS\51""
+
 REM Electricity cost share options (see docs\methodology.md, section 6):
 REM   --output-includes-power-passthrough  rent per MW excludes power; add the bill
 REM   --it-utilisation 0.7                 electricity file assumes full load;
@@ -57,6 +63,7 @@ set "indicators=--tiva-ghg-indicators"
 
 REM Electricity / behind-the-meter gas options (see docs\methodology.md).
 REM 0.92 is the Alberta share of planned capacity: an upper bound for BTM.
+REM With elec_split, BTM electricity is bought from gas generation (GasBL/GasP).
 set "elec_opts=--btm-natgas-share 0.92 --natgas-upstream-kgco2e-per-kwh 0.0"
 REM Optional embodied capex (needs dc_capex.csv and dc_capex_composition.csv):
 @REM set "capex=--capex"
@@ -67,7 +74,7 @@ REM Run model
 echo.
 echo Running the data-centre ICIO model...
 
-python global_datacentre_icio_model_v2.py --data-dir "%DATA_DIR%" --output-dir "%OUTPUT_DIR%" --A-file "%ICIO_DATA_DIR%\ICIO2025econA.RData" --X-file "%ICIO_DATA_DIR%\ICIO2025econX.RData" --FD-file "%ICIO_DATA_DIR%\ICIO2025econFD.RData" --emissions-extension "%DATA_DIR%\hybrid_emissions\direct_emissions.csv" --icio-year 2022 %canada_split% %india_split% %cloud_share% %indicators% %power_opts% %elec_opts% %capex% %ewaste_opts% %check_only%
+python global_datacentre_icio_model_v2.py --data-dir "%DATA_DIR%" --output-dir "%OUTPUT_DIR%" --A-file "%ICIO_DATA_DIR%\ICIO2025econA.RData" --X-file "%ICIO_DATA_DIR%\ICIO2025econX.RData" --FD-file "%ICIO_DATA_DIR%\ICIO2025econFD.RData" --emissions-extension "%DATA_DIR%\hybrid_emissions\direct_emissions.csv" --icio-year 2022 %canada_split% %india_split% %elec_split% %cloud_share% %indicators% %power_opts% %elec_opts% %capex% %ewaste_opts% %check_only%
 
 if errorlevel 1 (
     echo.

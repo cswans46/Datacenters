@@ -433,6 +433,13 @@ def summarise(
             "downstream_pct_of_global_2022": 100 * downstream_excl / baseline,
             "total_pct_of_destination_2022": 100 * (direct + upstream_excl) / destination_baseline,
             "foreign_origin_ghg_tonnes_co2e": float(up["foreign_origin_ghg_tonnes_co2e"]),
+            # Upstream split by where emissions occur (direct is domestic).
+            "foreign_upstream_ghg_tonnes_co2e": float(up["foreign_origin_ghg_tonnes_co2e"]),
+            "domestic_upstream_ghg_tonnes_co2e": upstream_excl - float(up["foreign_origin_ghg_tonnes_co2e"]),
+            "foreign_share_of_upstream_pct": (
+                100 * float(up["foreign_origin_ghg_tonnes_co2e"]) / upstream_excl
+                if upstream_excl else np.nan
+            ),
             "facility_gwh_basis": gwh,
             "grid_kgco2_per_kwh": grid_factor,
             "natgas_kgco2_per_kwh": phys.get("natgas_kgco2_per_kwh", np.nan),
@@ -546,6 +553,12 @@ def headline_text(headline: pd.DataFrame, origins: pd.DataFrame, capex: Optional
         )
         if pd.notna(row.purchased_electricity_ghg_tonnes_co2e):
             emis += f", of which purchased grid electricity {_mt(row.purchased_electricity_ghg_tonnes_co2e)}"
+        if pd.notna(row.foreign_upstream_ghg_tonnes_co2e):
+            emis += (
+                f"; {_mt(row.domestic_upstream_ghg_tonnes_co2e)} domestic and "
+                f"{_mt(row.foreign_upstream_ghg_tonnes_co2e)} foreign "
+                f"({row.foreign_share_of_upstream_pct:.0f}% of upstream)"
+            )
         emis += (
             f". Downstream income-based emissions (excluding direct): {_mt(row.downstream_excl_direct_ghg_tonnes_co2e)} "
             f"({row.downstream_pct_of_global_2022:.4f}%). Direct plus upstream equals "

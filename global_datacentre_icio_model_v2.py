@@ -821,7 +821,9 @@ def _load_sector_maps(A: pd.DataFrame, data_dir: Path, dc_target_overrides: dict
             "sector_label": sector_code,
             # OECD ICIO D35 corresponds to electricity, gas,
             # steam and air conditioning supply.
-            "is_electricity_sector": sector_code in {"35", "D35"},
+            "is_electricity_sector": (
+                sector_code in {"35", "D35"} or sector_code.startswith(("35_", "D35_"))
+            ),
         })
 
     sector_map = pd.DataFrame(records)
@@ -927,7 +929,10 @@ def _load_sector_maps(A: pd.DataFrame, data_dir: Path, dc_target_overrides: dict
                     f"that country: {target_key}"
                 )
 
-        if row.electricity_io_key not in A.index:
+        electricity_split_keys = [
+            k for k in A.index if str(k).startswith(f"{row.electricity_io_key}_")
+        ]
+        if row.electricity_io_key not in A.index and not electricity_split_keys:
             raise ValueError(
                 f"Unknown electricity industry for {row.country}: "
                 f"{row.electricity_io_key}"
@@ -2289,10 +2294,13 @@ def gross_output_to_final_demand(
 def hybrid_target_columns(
     A_np: np.ndarray,
     target_indices: list[int],
-    electricity_index: int,
+    electricity_index,
     electricity_cost_share: float,
     grid_share: float = 1.0,
     rescale_other_inputs: bool = True,
+    grid_weights=None,
+    btm_index=None,
+    btm_weights=None,
 ):
     """
     Replace the domestic-electricity coefficient of the data-centre columns
@@ -2312,6 +2320,12 @@ def hybrid_target_columns(
     else. Behind-the-meter electricity is not bought from the grid; its
     cost stays in the data-centre column as own-account generation.
 
+    With a split electricity sector, ``electricity_index`` is an array of
+    technology industries bought in proportion to ``grid_weights``, and the
+    behind-the-meter electricity is bought from the gas-generation
+    industries ``btm_index`` in proportion to ``btm_weights`` instead of
+    being own-account generation.
+
     Returns (new_columns, rescale_factors).
     """
     if not np.isfinite(electricity_cost_share):
@@ -2329,7 +2343,13 @@ def hybrid_target_columns(
         raise ValueError("grid_share must lie between zero and one.")
 
     columns = A_np[:, target_indices].copy()
-    old_electricity = columns[electricity_index, :].copy()
+    electricity_index = np.atleast_1d(np.asarray(electricity_index, dtype=int))
+    if grid_weights is None:
+        grid_weights = np.full(len(electricity_index), 1.0 / len(electricity_index))
+    grid_weights = np.asarray(grid_weights, dtype=float)
+    if not np.isclose(grid_weights.sum(), 1.0):
+        raise ValueError("Grid electricity weights must sum to one.")
+    old_electricity = columns[electricity_index, :].sum(axis=0)
 
     if rescale_other_inputs:
         factors = (1.0 - electricity_cost_share) / (1.0 - old_electricity)
@@ -2339,7 +2359,18 @@ def hybrid_target_columns(
     else:
         factors = np.ones(len(target_indices))
 
-    columns[electricity_index, :] = electricity_cost_share * grid_share
+    columns[electricity_index, :] = (
+        electricity_cost_share * grid_share * grid_weights[:, np.newaxis]
+    )
+
+    if btm_index is not None and len(np.atleast_1d(btm_index)) and grid_share < 1:
+        btm_index = np.atleast_1d(np.asarray(btm_index, dtype=int))
+        btm_weights = np.asarray(btm_weights, dtype=float)
+        if not np.isclose(btm_weights.sum(), 1.0):
+            raise ValueError("Behind-the-meter gas weights must sum to one.")
+        columns[btm_index, :] += (
+            electricity_cost_share * (1.0 - grid_share) * btm_weights[:, np.newaxis]
+        )
 
     if (columns.sum(axis=0) > 1 + 1e-9).any():
         raise ValueError(
@@ -2373,6 +2404,7 @@ def run_leontief(
     btm_countries: Iterable[str] = ("CAN",),
     natgas_upstream_kgco2e_per_kwh: float = 0.0,
     rescale_other_inputs: bool = True,
+    electricity_split=None,
 ):
     """
     Upstream (Leontief), direct and downstream (Ghosh) output changes and
@@ -2391,7 +2423,16 @@ def run_leontief(
                          to t/USD mn with the data-centre electricity price
         btm_natgas       projected_grid, with a share of facility electricity
                          generated behind the meter from natural gas (physical
-                         sensitivity and btm_countries only)
+                         sensitivity and btm_countries only). With split
+                         electricity it is bought from gas generation.
+
+    Split electricity (``electricity_split``, electricity_split.py): the
+    data centres buy grid electricity from the GTAP-Power technologies in
+    the mix of their split column; behind-the-meter electricity is bought
+    from the gas-generation industries GasBL/GasP (incumbent base-load/peak
+    split) at the natural-gas intensity.
+    projected_grid scales every technology's intensity by the same factor
+    so that the country's electricity sector matches the projected grid.
 
     Emissions are reported as
         direct      data-centre industries' own emissions plus on-site
@@ -2458,9 +2499,9 @@ def run_leontief(
     country_by_key = sector_lookup["country"].to_numpy()
     sector_by_key = sector_lookup["sector_code"].astype(str).to_numpy()
 
-    electricity_mask = np.isin(
-        sector_by_key, ["35", "D35"]
-    )
+    electricity_mask = np.array([
+        s in ("35", "D35") or s.startswith(("35_", "D35_")) for s in sector_by_key
+    ])
 
     country_blocks = {
         country: np.flatnonzero(country_by_key == country)
@@ -2486,12 +2527,35 @@ def run_leontief(
             [key_to_index[k] for k, _ in targets],
             np.array([w for _, w in targets], dtype=float),
         )
+        split_keys = (
+            electricity_split.tech_keys.get(row.country)
+            if electricity_split is not None else None
+        )
+        if split_keys:
+            idx = np.array([key_to_index[k] for k in split_keys], dtype=int)
+            t_idx, t_w = target_index_by_country[row.country]
+            bought = A_np[np.ix_(idx, t_idx)] @ t_w
+            weights = bought if bought.sum() > 0 else x_ref[idx]
+            gas = electricity_split.gas_keys(row.country)
+            gas = {k: w for k, w in gas.items() if k in key_to_index}
+            electricity_index_by_country[row.country] = {
+                "index": idx,
+                "weights": weights / weights.sum(),
+                "gas_index": np.array([key_to_index[k] for k in gas], dtype=int),
+                "gas_weights": np.array(list(gas.values()), dtype=float),
+            }
+            continue
         if row.electricity_io_key not in key_to_index:
             raise ValueError(
                 f"Electricity industry {row.electricity_io_key} for "
                 f"{row.country} is missing from ICIO."
             )
-        electricity_index_by_country[row.country] = key_to_index[row.electricity_io_key]
+        electricity_index_by_country[row.country] = {
+            "index": np.array([key_to_index[row.electricity_io_key]], dtype=int),
+            "weights": np.array([1.0]),
+            "gas_index": np.array([], dtype=int),
+            "gas_weights": np.array([], dtype=float),
+        }
 
     required = [
         "dc_output_shock_usd_mn",
@@ -2533,7 +2597,12 @@ def run_leontief(
             raise ValueError(f"No data-centre proxy industry is mapped for {country}.")
 
         target_dc_indices, target_dc_weights = target_index_by_country[country]
-        electricity_index = electricity_index_by_country[country]
+        supply = electricity_index_by_country[country]
+        electricity_index = supply["index"]
+        grid_weights = supply["weights"]
+        split_electricity = len(electricity_index) > 1
+        btm_gas_index = supply["gas_index"]
+        btm_gas_weights = supply["gas_weights"]
         destination_mask = country_by_key == country
         destination_block = country_blocks[country]
 
@@ -2544,9 +2613,22 @@ def run_leontief(
         # Projected-grid intensity of the destination electricity sector:
         # kg/kWh = t/MWh; t/MWh / (USD/MWh) * 1e6 = t per USD mn.
         projected_intensity = base_intensity.copy()
-        projected_intensity[electricity_index] = (
-            float(row.kgco2_per_kwh) * 1e6 / price
-        )
+        target_intensity = float(row.kgco2_per_kwh) * 1e6 / price
+        if split_electricity:
+            # Same proportional change for every technology, so that the
+            # country's electricity sector as a whole matches the projection.
+            base_sector_intensity = (
+                float(base_intensity[electricity_index] @ x_ref[electricity_index])
+                / float(x_ref[electricity_index].sum())
+            )
+            if base_sector_intensity > 0:
+                projected_intensity[electricity_index] = (
+                    base_intensity[electricity_index] * target_intensity / base_sector_intensity
+                )
+            else:
+                projected_intensity[electricity_index] = target_intensity
+        else:
+            projected_intensity[electricity_index] = target_intensity
 
         natgas_factor = (
             float(row.kgco2_per_kwh_natgas)
@@ -2654,6 +2736,11 @@ def run_leontief(
                         btm = grid_sensitivity == "btm_natgas"
                         grid_share = 1.0 - btm_natgas_share if btm else 1.0
 
+                        gas_keys = np.flatnonzero(
+                            destination_mask & np.isin(sector_by_key, ["06", "B06"])
+                        )
+                        split_btm = btm and split_electricity and len(btm_gas_index) > 0
+
                         if electricity_sensitivity == "physical_facility_demand":
                             new_columns, rescale = hybrid_target_columns(
                                 A_np,
@@ -2662,6 +2749,9 @@ def run_leontief(
                                 electricity_cost_share,
                                 grid_share=grid_share,
                                 rescale_other_inputs=rescale_other_inputs,
+                                grid_weights=grid_weights,
+                                btm_index=btm_gas_index if split_btm else None,
+                                btm_weights=btm_gas_weights if split_btm else None,
                             )
                         else:
                             new_columns = old_columns
@@ -2691,6 +2781,12 @@ def run_leontief(
                         else:
                             intensity = base_intensity
 
+                        if split_btm:
+                            # Gas plants supplying the data centres run at the
+                            # natural-gas combustion intensity.
+                            intensity = intensity.copy()
+                            intensity[btm_gas_index] = natgas_factor * 1e6 / price
+
                         # ---------------- Emissions ----------------------
                         emissions = delta_x * intensity
 
@@ -2710,10 +2806,11 @@ def run_leontief(
                             )
 
                         btm_vector = np.zeros(n)
-                        btm_vector[target_dc_indices[0]] += onsite_btm
-                        gas_keys = np.flatnonzero(
-                            destination_mask & np.isin(sector_by_key, ["06", "B06"])
-                        )
+                        if not split_btm:
+                            # Own-account generation is outside the table;
+                            # with split electricity it is already in
+                            # emissions (GasBL/GasP output x intensity).
+                            btm_vector[target_dc_indices[0]] += onsite_btm
                         if upstream_gas:
                             btm_vector[
                                 gas_keys[0] if len(gas_keys) else target_dc_indices[0]
@@ -2727,15 +2824,25 @@ def run_leontief(
                         direct_industry = float(emissions[target_dc_indices].sum())
                         direct_total = direct_industry + onsite_btm
 
-                        purchased_electricity_output = float(
-                            new_columns[electricity_index, :] @ dc_shocks
-                        )
-                        purchased_electricity_emissions = (
-                            purchased_electricity_output * intensity[electricity_index]
-                        )
+                        if split_electricity:
+                            # Emissions of the country's electricity
+                            # technologies, less on-site (behind-the-meter)
+                            # generation, which is direct.
+                            purchased_electricity_emissions = (
+                                float(emissions[electricity_index].sum())
+                                - (onsite_btm if split_btm else 0.0)
+                            )
+                        else:
+                            purchased_electricity_output = float(
+                                new_columns[electricity_index, :].sum(axis=0) @ dc_shocks
+                            )
+                            purchased_electricity_emissions = (
+                                purchased_electricity_output * float(intensity[electricity_index[0]])
+                            )
 
                         upstream_excl_direct = (
                             float(emissions.sum()) - direct_industry + upstream_gas
+                            - (onsite_btm if split_btm else 0.0)
                         )
                         total_footprint = direct_total + upstream_excl_direct
 
@@ -2821,7 +2928,7 @@ def run_leontief(
                             "electricity_cost_share_of_output": (
                                 electricity_cost_share
                                 if electricity_sensitivity == "physical_facility_demand"
-                                else float(old_columns[electricity_index, :] @ target_dc_weights)
+                                else float(old_columns[electricity_index, :].sum(axis=0) @ target_dc_weights)
                             ),
                             "other_inputs_rescale_factor": float(rescale @ target_dc_weights),
                             "btm_natgas_share": btm_natgas_share if btm else 0.0,
@@ -2832,6 +2939,8 @@ def run_leontief(
                             "upstream_excl_direct_ghg_tonnes_co2e": upstream_excl_direct,
                             "purchased_electricity_ghg_tonnes_co2e": purchased_electricity_emissions,
                             "btm_natgas_upstream_ghg_tonnes_co2e": upstream_gas,
+                            "btm_wired_to_gas_generation": bool(split_btm),
+                            "domestic_upstream_excl_direct_ghg_tonnes_co2e": upstream_excl_direct - (total - domestic),
                             # Total footprint = direct + upstream (kept under
                             # its historical name).
                             "global_upstream_ghg_tonnes_co2e": total_footprint,
@@ -3196,6 +3305,35 @@ def parse_args():
         help="Countries for which the btm_natgas sensitivity is calculated.",
     )
     elec.add_argument(
+        "--split-electricity-gtap",
+        type=Path,
+        default=None,
+        help="Split every country's electricity sector (35) into the GTAP-Power "
+             "technologies (method of cswans46/baltic). Path to "
+             "GDX12aPower23/GSDFDAT.GDX, or to a directory with VDFB.csv, "
+             "VMFB.csv and EVFB.csv. With this option behind-the-meter "
+             "electricity is bought from gas generation (GasBL/GasP).",
+    )
+    elec.add_argument(
+        "--gtap-power-emissions-gdx",
+        type=Path,
+        default=None,
+        help="Optional GTAP emissions GDX (MDF, MMF) used to split electricity "
+             "emissions by technology. Default: technologies' fossil-fuel purchases.",
+    )
+    elec.add_argument(
+        "--gams-system-dir",
+        default=None,
+        help="GAMS system directory for reading GDX files (e.g. C:\\GAMS\\51). "
+             "Default: found automatically.",
+    )
+    elec.add_argument(
+        "--electricity-split-countries",
+        nargs="+",
+        default=None,
+        help="ICIO countries whose electricity sector is split. Default: all.",
+    )
+    elec.add_argument(
         "--natgas-upstream-kgco2e-per-kwh",
         type=float,
         default=0.0,
@@ -3527,6 +3665,27 @@ def main():
         transforms.append(india_transform)
         LOG.info("Split ICIO dimensions: %s x %s", *A.shape)
 
+    # 1d. Optionally split every country's electricity sector into the
+    # GTAP-Power technologies (after the data-centre splits, so the new
+    # data-centre industries buy electricity in their own mix).
+    electricity_split = None
+    if args.split_electricity_gtap:
+        import electricity_split as es
+
+        gtap_power = es.load_gtap_power(
+            args.split_electricity_gtap, args.gtap_power_emissions_gdx, args.gams_system_dir,
+        )
+        A, X, FD, electricity_split, es_diag = es.split_icio_electricity(
+            A, X, FD, gtap_power, countries=args.electricity_split_countries,
+        )
+        es.write_diagnostics(args.output_dir / "electricity_split", es_diag, electricity_split)
+
+        def electricity_transform(df, _split=electricity_split):
+            return es.split_emissions_frame(df, _split)
+
+        transforms.append(electricity_transform)
+        LOG.info("Split ICIO dimensions: %s x %s", *A.shape)
+
     def emissions_transform(df):
         for transform in transforms:
             df = transform(df)
@@ -3686,6 +3845,7 @@ def main():
         btm_countries=args.btm_countries,
         natgas_upstream_kgco2e_per_kwh=args.natgas_upstream_kgco2e_per_kwh,
         rescale_other_inputs=not args.no_rescale_other_inputs,
+        electricity_split=electricity_split,
     )
 
     detail.to_parquet(

@@ -214,6 +214,71 @@ checks the full table: the row identity $\mathbf{x} = \mathbf{Z}\mathbf{1} + \ma
 and industries with negative value added, which are listed in
 `icio_negative_value_added.csv` and in the log.
 
+### 4d. Electricity split by generating technology (`--split-electricity-gtap`)
+
+Every country's ICIO electricity sector $p$ (35) is split into the GTAP-Power
+activities, following cswans46/baltic (`GTAP 12 2023 Shares/application.py`)
+and using GTAP 12 Power data only (`GDX12aPower23/GSDFDAT.GDX`: VDFB, VMFB,
+EVFB). The 13 activities are transmission and distribution (TnD), the 11
+generating technologies (NuclearBL, CoalBL, GasBL, WindBL, HydroBL, OilBL,
+OtherBL, GasP, HydroP, OilP, SolarP; BL base load, P peak) and GDT (gas
+distribution, steam and air conditioning, the rest of ICIO 35). Technologies
+without GTAP output in a region are dropped. ICIO countries use their own
+GTAP region (CN1/CN2 use CHN, MX1/MX2 MEX, MMR XSE); ROW uses every GTAP
+region not used by another ICIO country. GTAP commodities and activities are
+mapped to ICIO 2025 sectors with the GTAP-to-OECD concordance of the Baltic
+work (Chepeliev, 2023), one-to-many codes weighted by the country's ICIO
+output.
+
+*Sales.* For a domestic purchasing industry $j$ with GTAP sector $g(j)$,
+
+$$Z_{tj} = Z_{pj}\,\rho_{t,g(j)}, \qquad
+\rho_{t,g} = \frac{VDFB_{t,g}}{\sum_u VDFB_{u,g}},$$
+
+the purchaser's GTAP technology mix (in practice mostly TnD, which buys
+from the plants). Sales to electricity itself follow the GTAP
+technology-to-technology block $E$ (supplier row sums for the row split).
+Foreign purchasers, final demand and industries without GTAP purchases buy
+the economy-wide mix $\bar\rho_t \propto \sum_j \rho_{t,g(j)} Z_{pj}$.
+Technology output is $x_t = \sum_j Z_{tj} + \sum_k f_{tk}$, so
+$\sum_t x_t = x_p$.
+
+*Costs.* The first-guess cost of input $i$ to technology $t$ is
+$Z_{ip}\,w_{it}$, with $w_{it}$ the technology's GTAP purchases of the
+commodity, $VDFB$ for domestic inputs, $VMFB$ for imported inputs (foreign
+rows), and $E$ for the country's own technologies. Value-added targets use
+GTAP factor shares $s_t = EVFB_t / (VDFB_t + VMFB_t + EVFB_t)$, scaled as
+in section 4c; the $n \times K$ block is then RAS-balanced to the row
+targets $Z_{ip}$ and column targets $x_t - VA_t^*$. Every other cell is
+unchanged, so the table stays balanced.
+
+*Emissions.* The electricity row of the extension is split by GTAP
+fuel-combustion CO$_2$ by technology (MDF + MMF, `--gtap-power-emissions-gdx`)
+or, by default, by each technology's purchases of COA, OIL, GAS, P_C and GDT.
+Nuclear, hydro, wind and solar therefore have no direct emissions.
+
+*Data centres.* Grid electricity is bought from the technologies in the mix
+of the data-centre column of the split table (mostly TnD). Behind-the-meter
+electricity is bought directly from gas generation, split between GasBL and
+GasP by incumbent GTAP sales of each, instead of being own-account
+generation. The gas plants supplying the data centres run at
+$\varepsilon^{gas}$, so on-site emissions are unchanged
+($\beta\,\alpha\,\Delta G \times 1000 \times \varepsilon^{gas}$, reported as
+direct), while the plants' gas, pipeline and other inputs now come through
+the table, as coal does for India. Under `projected_grid` every
+technology's intensity is multiplied by the same factor so that the
+country's electricity sector as a whole matches the projected kg CO$_2$e/kWh.
+With the split, "purchased electricity" emissions are the country's
+electricity-technology emissions less on-site generation.
+
+Diagnostics: `electricity_split/electricity_split_technologies.csv`
+(output, value added, emission share and gas weight by technology) and
+`electricity_split_regions.csv` (GTAP regions used for each ICIO country).
+
+Limitation: as in the Baltic work, the plants' sales to TnD are scaled to
+the ICIO electricity sector's purchases from itself, so generation output is
+bounded by that intra-sector flow.
+
 ## 5. Country-of-origin override (optional)
 
 `dc_origin_override.py` re-weights the imported origins of selected inputs
@@ -374,8 +439,13 @@ where $\beta$ is the behind-the-meter (BTM) share (zero except in the
 `--no-rescale-other-inputs` disables it) keeps the column sum at or below
 one: when a larger part of each dollar of output pays for electricity, less
 is left for other inputs and value added. BTM electricity is not bought
-from the grid; its cost stays in the data-centre column as own-account
-generation.
+from the grid. Without the electricity split its cost stays in the
+data-centre column as own-account generation. With the split (section 4d)
+it is bought from the gas-generation industries of the ICIO table:
+
+$$a'_{gk} = a_{gk}\,\frac{1-e}{1-a_{Ek}} + e\,\beta\,\omega_g, \qquad g \in \{\text{GasBL}, \text{GasP}\},$$
+
+with $\omega_g$ the incumbent base-load/peak split of gas generation.
 
 The model raises an error if $e \ge 1$ and logs a warning if $e > 0.5$,
 because then output per MW is low relative to electricity cost.
@@ -423,9 +493,15 @@ default Canada; share $\beta$ = `--btm-natgas-share`, default 0.92):
 $$E^{onsite} = \beta\,\alpha\,\Delta G \times 1000 \times \varepsilon^{gas}, \qquad
 E^{gas,up} = \beta\,\alpha\,\Delta G \times 1000 \times \varepsilon^{gas,up},$$
 
-where $\varepsilon^{gas}$ is `kgco2_per_kwh_natgas` (combustion) and
-$\varepsilon^{gas,up}$ is `--natgas-upstream-kgco2e-per-kwh` (extraction,
-processing, transport and methane leakage; default 0). The grid supplies
+where $\varepsilon^{gas}$ is `kgco2_per_kwh_natgas` (combustion, direct)
+and $\varepsilon^{gas,up}$ is `--natgas-upstream-kgco2e-per-kwh`, an
+exogenous alternative for extraction, processing, transport and methane
+leakage (default 0). With the electricity split, $E^{onsite}$ is the
+emissions of the gas-generation industries' sales to the data centres at
+$\varepsilon^{gas}$, and the gas plants' own inputs come through the table;
+leave $\varepsilon^{gas,up}$ at 0 then to avoid double counting. The comparison with grid supply,
+$\beta\,\alpha\,\Delta G \times 1000 \times (\varepsilon^{gas} - \varepsilon^{grid})$,
+is combustion only. The grid supplies
 only $(1-\beta)$ of facility electricity through $a'_{ES}$. The default
 0.92 is the share of planned Canadian capacity located in Alberta; it is an
 upper bound for the BTM share, not an observed value.
@@ -570,8 +646,8 @@ in the build year, reported separately in
    70% utilisation (section 6), which lowers these to about 29% and 41%.
 4. Electricity intensity is a national average converted with the
    data-centre price; provincial/state differences are not modelled.
-5. BTM share 0.92 is an upper bound; gas upstream emissions default to
-   zero.
+5. BTM share 0.92 is an upper bound. Without the electricity split the
+   BTM gas supply chain is missing (combustion only).
 6. Construction and IT hardware are excluded unless `--capex` is used.
 7. Indirect water is not estimated; e-waste covers servers only at
    GB300 NVL72 density (section 7).
@@ -600,6 +676,8 @@ in the build year, reported separately in
 | Server-origin override sent Mexico's share to the empty `MEX_26` row (ICIO 2025 reports Mexico as MX1/MX2), leaving about USD 119 mn of sales with zero output and zero emissions | CHN/MEX shares are spread over CN1/CN2 and MX1/MX2 by output; zero-output rows are never used; the balance check names failing rows (`icio_row_identity_errors.csv`) | Table balanced again; Mexican server production now carries emissions |
 | Canadian CLD/DPH sold to Canadian industries in the same mix as all IT services | Purchasers of NAICS 51821 products from the 2022 SUT, RAS-balanced | Downstream emissions reflect who buys hosting and data processing |
 | Electricity cost share fixed by rent per MW at full load | `--output-includes-power-passthrough`, `--it-utilisation` | Lower, sourced electricity shares |
+| Electricity a single sector, so BTM gas in Canada had no gas supply chain while India's coal did | `--split-electricity-gtap`: GTAP-Power split of every country's electricity (section 4d); BTM bought from GasBL/GasP | Gas plants' inputs endogenous; emissions by technology |
+| Upstream not split by location | Headline reports domestic and foreign upstream emissions and the foreign share | New columns |
 
 ## References
 
