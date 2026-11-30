@@ -133,6 +133,8 @@ def country_name(code: str) -> str:
 
 def sector_name(code: str) -> str:
     code = str(code)
+    if code.startswith("35_"):
+        return f"electricity ({code.split('_', 1)[1]})"
     base = code.split("_")[0] if code not in SECTOR_NAMES else code
     return SECTOR_NAMES.get(code, SECTOR_NAMES.get(base, code))
 

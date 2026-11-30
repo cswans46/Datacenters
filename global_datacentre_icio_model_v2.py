@@ -1962,8 +1962,14 @@ def build_scenarios(
 
         # Output-weighted electricity coefficient over the proxy targets
         # (a single sector unless the proxy has been split).
+        # With the GTAP-Power split, sum over the electricity technologies.
+        electricity_rows = (
+            [cfg.electricity_io_key]
+            if cfg.electricity_io_key in A.index
+            else [k for k in A.index if str(k).startswith(f"{cfg.electricity_io_key}_")]
+        )
         coefficient = float(sum(
-            weight * A.loc[cfg.electricity_io_key, target_key]
+            weight * A.loc[electricity_rows, target_key].sum()
             for target_key, weight in dc_targets_of(cfg)
         ))
 
