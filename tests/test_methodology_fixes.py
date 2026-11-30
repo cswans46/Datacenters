@@ -192,6 +192,14 @@ def test_headline_summary_new_outputs(model, tmp_path):
     assert row.btm_increase_vs_projected_grid_tonnes_co2e == pytest.approx(0.92 * 800 * 1000 * (0.36 - 0.04))
     assert origins.iloc[0].origin_country == "USA"
     assert "Top 1 foreign supplier" in (tmp_path / "headline_summary.md").read_text()
+    # Domestic + foreign = total for upstream and downstream; direct is domestic.
+    assert row.domestic_upstream_ghg_tonnes_co2e + row.foreign_upstream_ghg_tonnes_co2e == pytest.approx(
+        row.upstream_excl_direct_ghg_tonnes_co2e)
+    assert row.domestic_downstream_ghg_tonnes_co2e + row.foreign_downstream_ghg_tonnes_co2e == pytest.approx(
+        row.downstream_excl_direct_ghg_tonnes_co2e)
+    assert row.foreign_downstream_ghg_tonnes_co2e > 0
+    assert row.domestic_direct_ghg_tonnes_co2e == pytest.approx(row.direct_ghg_tonnes_co2e)
+    assert "| Downstream (excl. direct) |" in (tmp_path / "headline_summary.md").read_text()
 
 
 def test_ewaste_reference_case():

@@ -596,6 +596,14 @@ scenario year, `cumulative_vs_first_year`, `all_expansion`,
 `headline_summary.csv`, `headline_top_origin_countries.csv` and
 `headline_summary.md` (abstract-ready sentences).
 
+Each headline row splits the footprint by where emissions occur. Direct
+emissions (data-centre industries and on-site generation) are domestic.
+Upstream and downstream emissions (both excluding direct) are split into
+domestic, $\sum_{i \in d} \varepsilon_i \Delta x_i$, and foreign, the rest:
+`domestic_upstream_ghg_tonnes_co2e`, `foreign_upstream_ghg_tonnes_co2e`,
+`foreign_share_of_upstream_pct`, and the same for downstream. The Markdown
+summary shows them as a table.
+
 For outputs written before the fixes ("legacy"), it reconstructs the
 components as: direct = data-centre industry emissions + $0.92\,\Delta G\,\varepsilon^{gas}$;
 upstream = total − direct; downstream = the `icio_endogenous` Ghosh run

@@ -440,6 +440,16 @@ def summarise(
                 100 * float(up["foreign_origin_ghg_tonnes_co2e"]) / upstream_excl
                 if upstream_excl else np.nan
             ),
+            # Downstream split by where emissions occur (the excluded
+            # data-centre industries are domestic).
+            "foreign_downstream_ghg_tonnes_co2e": float(down.get("foreign_origin_ghg_tonnes_co2e", np.nan)),
+            "domestic_downstream_ghg_tonnes_co2e": downstream_excl - float(down.get("foreign_origin_ghg_tonnes_co2e", np.nan)),
+            "foreign_share_of_downstream_pct": (
+                100 * float(down.get("foreign_origin_ghg_tonnes_co2e", np.nan)) / downstream_excl
+                if downstream_excl else np.nan
+            ),
+            # Direct emissions occur in the destination country.
+            "domestic_direct_ghg_tonnes_co2e": direct,
             "facility_gwh_basis": gwh,
             "grid_kgco2_per_kwh": grid_factor,
             "natgas_kgco2_per_kwh": phys.get("natgas_kgco2_per_kwh", np.nan),
@@ -561,11 +571,33 @@ def headline_text(headline: pd.DataFrame, origins: pd.DataFrame, capex: Optional
             )
         emis += (
             f". Downstream income-based emissions (excluding direct): {_mt(row.downstream_excl_direct_ghg_tonnes_co2e)} "
-            f"({row.downstream_pct_of_global_2022:.4f}%). Direct plus upstream equals "
+            f"({row.downstream_pct_of_global_2022:.4f}%)"
+        )
+        if pd.notna(row.foreign_downstream_ghg_tonnes_co2e):
+            emis += (
+                f"; {_mt(row.domestic_downstream_ghg_tonnes_co2e)} domestic and "
+                f"{_mt(row.foreign_downstream_ghg_tonnes_co2e)} foreign "
+                f"({row.foreign_share_of_downstream_pct:.0f}% of downstream)"
+            )
+        emis += (
+            f". Direct plus upstream equals "
             f"{row.total_pct_of_destination_2022:.2f}% of {name}'s 2022 production emissions."
         )
         lines.append(emis)
         lines.append("")
+        lines += [
+            "| Component | Domestic (Mt) | Foreign (Mt) | Total (Mt) | Foreign share |",
+            "|---|---|---|---|---|",
+            f"| Direct | {row.domestic_direct_ghg_tonnes_co2e / 1e6:.2f} | 0.00 | "
+            f"{row.direct_ghg_tonnes_co2e / 1e6:.2f} | 0% |",
+            f"| Upstream (excl. direct) | {row.domestic_upstream_ghg_tonnes_co2e / 1e6:.2f} | "
+            f"{row.foreign_upstream_ghg_tonnes_co2e / 1e6:.2f} | "
+            f"{row.upstream_excl_direct_ghg_tonnes_co2e / 1e6:.2f} | {row.foreign_share_of_upstream_pct:.0f}% |",
+            f"| Downstream (excl. direct) | {row.domestic_downstream_ghg_tonnes_co2e / 1e6:.2f} | "
+            f"{row.foreign_downstream_ghg_tonnes_co2e / 1e6:.2f} | "
+            f"{row.downstream_excl_direct_ghg_tonnes_co2e / 1e6:.2f} | {row.foreign_share_of_downstream_pct:.0f}% |",
+            "",
+        ]
         lines.append(
             f"Operational cooling water: {row.operational_water_ml_level / 1e3:,.1f} billion litres in {row.year} "
             f"({row.operational_water_ml_change / 1e3:+,.1f} billion litres over {period})."
