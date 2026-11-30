@@ -452,6 +452,13 @@ def summarise(
             ),
             # Direct emissions occur in the destination country.
             "domestic_direct_ghg_tonnes_co2e": direct,
+            # Generation mix of the destination before / after (split electricity).
+            **{k: float(up.get(k, np.nan)) for k in (
+                "generation_mix_intensity_before_kg_per_kwh",
+                "generation_mix_intensity_after_kg_per_kwh",
+                "generation_gas_share_before_pct",
+                "generation_gas_share_after_pct",
+            )},
             "facility_gwh_basis": gwh,
             "grid_kgco2_per_kwh": grid_factor,
             "natgas_kgco2_per_kwh": phys.get("natgas_kgco2_per_kwh", np.nan),
@@ -587,6 +594,15 @@ def headline_text(headline: pd.DataFrame, origins: pd.DataFrame, capex: Optional
         )
         lines.append(emis)
         lines.append("")
+        if pd.notna(getattr(row, "generation_gas_share_after_pct", np.nan)):
+            lines.append(
+                f"Generation mix of {name}: gas {row.generation_gas_share_before_pct:.1f}% -> "
+                f"{row.generation_gas_share_after_pct:.1f}% of generation output; intensity "
+                f"{row.generation_mix_intensity_before_kg_per_kwh:.3f} -> "
+                f"{row.generation_mix_intensity_after_kg_per_kwh:.3f} kg CO2e/kWh (approximate, "
+                "converted with the data-centre electricity price)."
+            )
+            lines.append("")
         lines += [
             "| Component | Domestic (Mt) | Foreign (Mt) | Total (Mt) | Foreign share |",
             "|---|---|---|---|---|",

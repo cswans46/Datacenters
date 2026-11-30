@@ -2542,7 +2542,9 @@ def run_leontief(
             t_idx, t_w = target_index_by_country[row.country]
             bought = A_np[np.ix_(idx, t_idx)] @ t_w
             weights = bought if bought.sum() > 0 else x_ref[idx]
-            gas = electricity_split.gas_keys(row.country)
+            from electricity_split import base_sector as _base_sector
+            dc_sector = _base_sector(dc_targets_of(row)[0][0].split("_", 1)[1])
+            gas = electricity_split.gas_keys(row.country, purchaser_sector=dc_sector)
             gas = {k: w for k, w in gas.items() if k in key_to_index}
             electricity_index_by_country[row.country] = {
                 "index": idx,
@@ -2850,6 +2852,40 @@ def run_leontief(
                             float(emissions.sum()) - direct_industry + upstream_gas
                             - (onsite_btm if split_btm else 0.0)
                         )
+
+                        # Generation mix of the destination before and after
+                        # the data-centre demand (split electricity only):
+                        # output-weighted emissions intensity of the
+                        # generating technologies (TnD and GDT excluded).
+                        mix_metrics = {}
+                        if split_electricity:
+                            gen = np.array([
+                                k for k in electricity_index
+                                if keys[k].rsplit("_", 1)[1] not in ("TnD", "GDT")
+                            ], dtype=int)
+                            gas_gen = np.array([
+                                k for k in gen if keys[k].rsplit("_", 1)[1] in ("GasBL", "GasP")
+                            ], dtype=int)
+                            before, after = x_ref[gen], x_ref[gen] + delta_x[gen]
+                            to_kg_kwh = price / 1e6
+                            mix_metrics = {
+                                "generation_mix_intensity_before_kg_per_kwh": (
+                                    float(intensity[gen] @ before / before.sum()) * to_kg_kwh
+                                    if before.sum() > 0 else np.nan
+                                ),
+                                "generation_mix_intensity_after_kg_per_kwh": (
+                                    float(intensity[gen] @ after / after.sum()) * to_kg_kwh
+                                    if after.sum() > 0 else np.nan
+                                ),
+                                "generation_gas_share_before_pct": (
+                                    100 * float(x_ref[gas_gen].sum() / before.sum())
+                                    if before.sum() > 0 else np.nan
+                                ),
+                                "generation_gas_share_after_pct": (
+                                    100 * float((x_ref[gas_gen] + delta_x[gas_gen]).sum() / after.sum())
+                                    if after.sum() > 0 else np.nan
+                                ),
+                            }
                         total_footprint = direct_total + upstream_excl_direct
 
                         # ---------------- Output and value added ---------
@@ -2946,6 +2982,7 @@ def run_leontief(
                             "purchased_electricity_ghg_tonnes_co2e": purchased_electricity_emissions,
                             "btm_natgas_upstream_ghg_tonnes_co2e": upstream_gas,
                             "btm_wired_to_gas_generation": bool(split_btm),
+                            **mix_metrics,
                             "domestic_upstream_excl_direct_ghg_tonnes_co2e": upstream_excl_direct - (total - domestic),
                             # Total footprint = direct + upstream (kept under
                             # its historical name).

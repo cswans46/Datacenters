@@ -394,12 +394,24 @@ class ElectricitySplit:
     def tech_of(self, key: str) -> str:
         return key.rsplit("_", 1)[1]
 
-    def gas_keys(self, country: str) -> dict[str, float]:
-        """New io_keys and weights for additional gas generation (base load / peak)."""
+    def gas_keys(self, country: str, purchaser_sector: str = "62T63") -> dict[str, float]:
+        """
+        New io_keys and weights for additional gas generation (base load /
+        peak): the purchaser sector's GTAP demand for GasBL and GasP (CMN,
+        which contains ICIO 62T63, for data centres) if it buys both,
+        otherwise incumbent sales of each.
+        """
         s = self.shares.get(country)
         if s is None:
             return {}
-        return {f"{self.parent_keys[country]}_{g}": w for g, w in s.gas_weights.items()}
+        weights = s.gas_weights
+        demand = s.sales_by_sector.get(purchaser_sector)
+        if demand is not None:
+            own = {g: float(demand[s.techs.index(g)]) for g in GAS_GENERATION if g in s.techs}
+            if own and sum(own.values()) > 0 and all(v > 0 for v in own.values()):
+                total = sum(own.values())
+                weights = {g: v / total for g, v in own.items()}
+        return {f"{self.parent_keys[country]}_{g}": w for g, w in weights.items()}
 
 
 def _parent_key(country: str, keys: set[str]) -> Optional[str]:
@@ -410,6 +422,43 @@ def _parent_key(country: str, keys: set[str]) -> Optional[str]:
     return None
 
 
+def _cross_ras(TL, TR, BL, x_tech, row_targets, col_targets, max_iter=20000, tol=1e-9):
+    """
+    Biproportional balance of the cross-shaped block of one split sector:
+
+        [ TL  TR ]   TL  K x K   technology -> technology (internal block)
+        [ BL  0  ]   TR  K x m   technology -> other purchasers and final demand
+                     BL  r x K   other inputs and value added -> technology
+
+    Row targets: x_t for the technology rows, row_targets for the input rows.
+    Column targets: x_t for the technology columns, col_targets for the
+    purchasers. Negative cells (e.g. inventory changes) are held fixed.
+    """
+    TL, TR, BL = (np.asarray(a, dtype=float).copy() for a in (TL, TR, BL))
+    neg_tr, neg_bl = np.minimum(TR, 0.0), np.minimum(BL, 0.0)
+    TR, BL = np.maximum(TR, 0.0), np.maximum(BL, 0.0)
+    xr = x_tech - neg_tr.sum(axis=1)                     # tech row targets (positive part)
+    xc = x_tech - neg_bl.sum(axis=0)                     # tech column targets
+    rt = np.asarray(row_targets, float) - neg_bl.sum(axis=1)
+    ct = np.asarray(col_targets, float) - neg_tr.sum(axis=0)
+    scale = max(1.0, float(np.abs(x_tech).max()))
+    err = np.inf
+    for it in range(1, max_iter + 1):
+        r_tech = np.divide(xr, TL.sum(1) + TR.sum(1), out=np.ones_like(xr), where=(TL.sum(1) + TR.sum(1)) > 0)
+        r_in = np.divide(rt, BL.sum(1), out=np.ones_like(rt), where=BL.sum(1) > 0)
+        TL *= r_tech[:, None]; TR *= r_tech[:, None]; BL *= r_in[:, None]
+        c_tech = np.divide(xc, TL.sum(0) + BL.sum(0), out=np.ones_like(xc), where=(TL.sum(0) + BL.sum(0)) > 0)
+        c_out = np.divide(ct, TR.sum(0), out=np.ones_like(ct), where=TR.sum(0) > 0)
+        TL *= c_tech[None, :]; BL *= c_tech[None, :]; TR *= c_out[None, :]
+        err = max(
+            np.abs(TL.sum(1) + TR.sum(1) - xr).max(), np.abs(BL.sum(1) - rt).max(),
+            np.abs(TL.sum(0) + BL.sum(0) - xc).max(), np.abs(TR.sum(0) - ct).max(),
+        )
+        if err < tol * scale:
+            break
+    return TL, TR + neg_tr, BL + neg_bl, {"iterations": it, "max_error": float(err)}
+
+
 def split_icio_electricity(
     A: pd.DataFrame,
     X: pd.Series,
@@ -417,10 +466,32 @@ def split_icio_electricity(
     gtap: GtapPower,
     countries: Optional[Iterable[str]] = None,
     region_overrides: Optional[dict[str, list[str]]] = None,
+    blend: float = 0.0,
 ):
-    """Split <country>_35 into GTAP-Power technologies for every country."""
-    from split_rebalance import ras_split_columns, scaled_va_targets
+    """
+    Split <country>_35 into GTAP-Power technologies for every country.
 
+    Every block of the ICIO electricity sector is shared out with the GTAP
+    shares of the same block: output by technology output shares, value
+    added by factor-payment shares, each intermediate input by the
+    technologies' purchases of it (domestic VDFB, imported VMFB), the
+    electricity-to-electricity block by the GTAP technology block, and sales
+    by purchasers' technology mix. One biproportional balance per country
+    reconciles the blocks (row and column totals of every technology equal
+    its output; every other ICIO cell unchanged).
+
+    The ICIO flows into and out of the electricity sector are kept; its
+    purchases from itself are replaced by the GTAP technology-to-technology
+    flows (mostly generation sold to TnD), which GTAP-Power records
+    separately. With g the GTAP share of internal flows in technology
+    output, total technology output is (x_p - Z_pp) / (1 - g), shared by
+    GTAP output shares, so every technology keeps its GTAP size relative to
+    the others.
+
+    ``blend`` mixes the output-share mix into the seeds (as in the RAS
+    sensitivity of cswans46/baltic). If a country's balance does not
+    converge without it, the split is retried with blend = 0.1.
+    """
     keys = list(A.index)
     key_set = set(keys)
     n = len(keys)
@@ -431,6 +502,7 @@ def split_icio_electricity(
     x = X.reindex(keys).to_numpy(dtype=float)
     Z = A.to_numpy(dtype=float) * x[None, :]
     F = FD.reindex(keys).to_numpy(dtype=float)
+    nf = F.shape[1]
     va = x - Z.sum(axis=0)
     pos = {k: i for i, k in enumerate(keys)}
     country_of = np.array([_key_parts(k)[0] for k in keys])
@@ -449,36 +521,106 @@ def split_icio_electricity(
         parents[c], shares[c] = p, s
     if not parents:
         raise ValueError("No electricity sector could be split.")
-
     parent_idx = {pos[p]: c for c, p in parents.items()}
 
-    # ---- 1. Sales: split each parent row over the original columns ---------
-    new_rows: dict[str, np.ndarray] = {}
-    new_fd: dict[str, np.ndarray] = {}
+    def normalise(w):
+        w = np.asarray(w, float)
+        return w / w.sum() if w.sum() > 0 else None
+
+    # ---- 1. One cross-shaped balance per country -------------------------
+    blocks = {}
+    diagnostics = []
+    def build(c, p, blend, max_iter=20000):
+        s, i = shares[c], pos[p]
+        kk = len(s.techs)
+        out_share = s.output / s.output.sum()
+        E = s.elec_block
+        g = min(E.sum() / s.output.sum(), 0.95) if E.sum() > 0 else Z[i, i] / x[i]
+        x_t = (x[i] - Z[i, i]) / (1.0 - g) * out_share           # GTAP output shares
+
+        other = np.array([j for j in range(n) if j != i])
+        # Internal block: GTAP technology-to-technology purchases.
+        internal = x_t.sum() - (x[i] - Z[i, i])
+        TL = (E / E.sum() if E.sum() > 0 else np.outer(out_share, out_share)) * internal
+
+        # Sales: purchasers' GTAP technology mix; others buy the industry mix.
+        R = np.zeros((kk, n))
+        mix = np.zeros(kk)
+        for j in other:
+            if country_of[j] == c:
+                w = s.sales_by_sector.get(sector_of[j])
+                if w is not None:
+                    R[:, j] = w
+                    mix += w * Z[i, j]
+        mix = normalise(mix)
+        if mix is None:
+            mix = out_share
+        for j in other:
+            if not R[:, j].any():
+                R[:, j] = mix
+        R = (1.0 - blend) * R + blend * out_share[:, None]
+        fd_mix = (1.0 - blend) * mix + blend * out_share
+        TR = np.hstack([R[:, other] * Z[i, other][None, :], fd_mix[:, None] * F[i, :][None, :]])
+        col_targets = np.concatenate([Z[i, other], F[i, :]])
+
+        # Inputs: each input shared by the technologies' GTAP purchases of it;
+        # value added by GTAP factor payments.
+        tot = sum(s.dom_inputs.values(), np.zeros(kk)) + sum(s.imp_inputs.values(), np.zeros(kk))
+        fallback = normalise(tot)
+        if fallback is None:
+            fallback = out_share
+        BL = np.zeros((len(other) + 1, kk))
+        for r, j in enumerate(other):
+            if Z[j, i] == 0:
+                continue
+            if country_of[j] == c:
+                w = normalise(s.dom_inputs.get(sector_of[j], np.zeros(kk)))
+            else:
+                w = normalise(s.imp_inputs.get(sector_of[j], np.zeros(kk)))
+                if w is None:
+                    w = normalise(s.dom_inputs.get(sector_of[j], np.zeros(kk)))
+            w = w if w is not None else fallback
+            BL[r] = Z[j, i] * ((1.0 - blend) * w + blend * out_share)
+        factor = normalise(s.factor)
+        factor = factor if factor is not None else out_share
+        BL[-1] = va[i] * ((1.0 - blend) * factor + blend * out_share)
+        row_targets = np.concatenate([Z[other, i], [va[i]]])
+
+        TL = (1.0 - blend) * TL + blend * np.outer(out_share, out_share) * internal
+        TL, TR, BL, info = _cross_ras(TL, TR, BL, x_t, row_targets, col_targets, max_iter=max_iter)
+        return {"other": other, "TL": TL, "TR": TR, "BL": BL, "x": x_t}, info
+
     for c, p in parents.items():
         s, i = shares[c], pos[p]
         kk = len(s.techs)
-        dom_cols = np.flatnonzero((country_of == c) & (sector_of != ELECTRICITY_SECTOR))
-        W = np.zeros((kk, n))
-        mix = np.zeros(kk)
-        for j in dom_cols:
-            w = s.sales_by_sector.get(sector_of[j])
-            if w is not None:
-                W[:, j] = w
-                mix += w * Z[i, j]
-        if mix.sum() <= 0:
-            mix = s.output / s.output.sum()
-        mix = mix / mix.sum()
-        for j in range(n):
-            if not W[:, j].any():
-                W[:, j] = mix
-        supply = s.elec_block.sum(axis=1)
-        W[:, i] = supply / supply.sum() if supply.sum() > 0 else mix
-        new_rows[c] = W * Z[i, :][None, :]
-        new_fd[c] = mix[:, None] * F[i, :][None, :]
+        used_blend = blend
+        block, info = build(c, p, blend, max_iter=3000 if blend < 0.1 else 20000)
+        if info["max_error"] > 1e-6 * max(1.0, x[i]) and blend < 0.1:
+            used_blend = 0.1
+            block, info = build(c, p, used_blend)
+            LOG.info("%s electricity split: balanced with blend %.2f.", c, used_blend)
+        if info["max_error"] > 1e-6 * max(1.0, x[i]):
+            LOG.warning("%s electricity split: balance error %.3e after %d iterations",
+                        c, info["max_error"], info["iterations"])
+        blocks[c] = block
+        x_t, BL = block["x"], block["BL"]
+        out_share = s.output / s.output.sum()
+        gtap_va_share = np.divide(s.factor, s.output, out=np.zeros(kk), where=s.output > 0)
+        for t, tech in enumerate(s.techs):
+            diagnostics.append({
+                "country": c, "gtap_regions": " ".join(regions.get(c, [])), "technology": tech,
+                "io_key": f"{p}_{tech}", "output_usd_mn": x_t[t], "output_share": out_share[t],
+                "value_added_usd_mn": BL[-1, t],
+                "value_added_share_of_output": BL[-1, t] / x_t[t] if x_t[t] else np.nan,
+                "gtap_value_added_share_of_output": gtap_va_share[t],
+                "gtap_output": s.output[t], "emission_share": s.emission_weights[t],
+                "gas_weight": s.gas_weights.get(tech, 0.0),
+                "ras_iterations": info["iterations"], "ras_max_error": info["max_error"],
+                "blend": used_blend,
+            })
 
-    # Row order of the split table: each parent replaced in place by its techs.
-    order: list[tuple[str, object]] = []      # ("orig", idx) or ("tech", (country, t))
+    # ---- 2. Assemble ------------------------------------------------------
+    order: list[tuple[str, object]] = []
     for k in keys:
         i = pos[k]
         if i in parent_idx:
@@ -486,88 +628,66 @@ def split_icio_electricity(
             order += [("tech", (c, t)) for t in range(len(shares[c].techs))]
         else:
             order.append(("orig", i))
-    n1 = len(order)
-
-    Z1 = np.zeros((n1, n))
-    F1 = np.zeros((n1, F.shape[1]))
+    n2 = len(order)
+    new_index = {}
     for r, (kind, ref) in enumerate(order):
-        if kind == "orig":
-            Z1[r], F1[r] = Z[ref], F[ref]
-        else:
-            c, t = ref
-            Z1[r], F1[r] = new_rows[c][t], new_fd[c][t]
-    x_tech = {c: new_rows[c].sum(axis=1) + new_fd[c].sum(axis=1) for c in parents}
+        new_index[(kind, ref if kind == "orig" else tuple(ref))] = r
+    orig_rows = [ref for kind, ref in order if kind == "orig"]
+    orig_pos = np.array([new_index[("orig", j)] for j in orig_rows])
 
-    row_country = np.array([country_of[ref] if kind == "orig" else ref[0] for kind, ref in order])
-    row_sector = np.array([sector_of[ref] if kind == "orig" else ELECTRICITY_SECTOR for kind, ref in order])
-    row_tech = [ref[1] if kind == "tech" else None for kind, ref in order]
+    Z2 = np.zeros((n2, n2))
+    F2 = np.zeros((n2, nf))
+    Z2[np.ix_(orig_pos, orig_pos)] = Z[np.ix_(orig_rows, orig_rows)]
+    F2[orig_pos] = F[orig_rows]
 
-    # ---- 2. Costs: split each parent column, RAS-balanced -----------------
-    new_cols: dict[str, np.ndarray] = {}
-    diagnostics = []
-    for c, p in parents.items():
-        s, i = shares[c], pos[p]
-        kk = len(s.techs)
-        col = Z1[:, i]
-        tot = sum(s.dom_inputs.values(), np.zeros(kk)) + sum(s.imp_inputs.values(), np.zeros(kk))
-        fallback = tot / tot.sum() if tot.sum() > 0 else s.output / s.output.sum()
-        seed = np.zeros((n1, kk))
-        for r in np.flatnonzero(col != 0):
-            if row_country[r] == c and row_tech[r] is not None:
-                w = s.elec_block[row_tech[r]]
-            elif row_country[r] == c:
-                w = s.dom_inputs.get(row_sector[r])
-            else:
-                w = s.imp_inputs.get(row_sector[r])
-                if w is None or w.sum() <= 0:
-                    w = s.dom_inputs.get(row_sector[r])
-            if w is None or w.sum() <= 0:
-                w = fallback
-            seed[r] = col[r] * w / w.sum()
+    tech_pos = {c: np.array([new_index[("tech", (c, t))] for t in range(len(shares[c].techs))])
+                for c in parents}
+    # Positions in the split table of each country's "other" index.
+    for c, b in blocks.items():
+        tp = tech_pos[c]
+        other = b["other"]
+        Z2[np.ix_(tp, tp)] = b["TL"]
+        TR_z, TR_f = b["TR"][:, :len(other)], b["TR"][:, len(other):]
+        F2[tp] = TR_f
+        for col_k, j in enumerate(other):
+            if j in parent_idx:
+                continue                                 # cross-country electricity: below
+            Z2[tp, new_index[("orig", j)]] = TR_z[:, col_k]
+        for row_k, j in enumerate(other):
+            if j in parent_idx:
+                continue
+            Z2[new_index[("orig", j)], tp] = b["BL"][row_k]
+    # Electricity sold by one split country to another: combine both splits
+    # (outer product over the original cell keeps both margins).
+    for c, b in blocks.items():
+        other_c = {j: k for k, j in enumerate(b["other"])}
+        for d, bd in blocks.items():
+            if d == c:
+                continue
+            cell = Z[pos[parents[c]], pos[parents[d]]]
+            if cell == 0:
+                continue
+            sales = b["TR"][:, other_c[pos[parents[d]]]]                     # c techs -> d parent
+            other_d = {j: k for k, j in enumerate(bd["other"])}
+            inputs = bd["BL"][other_d[pos[parents[c]]]]                        # c parent -> d techs
+            Z2[np.ix_(tech_pos[c], tech_pos[d])] = np.outer(sales, inputs) / cell
 
-        xt = x_tech[c]
-        va_t = scaled_va_targets(va[i], xt, s.va_share)
-        if (xt - va_t < -1e-9).any():
-            LOG.warning("%s: GTAP value-added shares exceed technology output; "
-                        "value added shared in proportion to output.", c)
-            va_t = va[i] * xt / xt.sum()
-        balanced, info = ras_split_columns(seed, col, xt, va_t, label=f"{c} electricity split")
-        new_cols[c] = balanced
-        for t, tech in enumerate(s.techs):
-            diagnostics.append({
-                "country": c, "gtap_regions": " ".join(regions.get(c, [])), "technology": tech,
-                "io_key": f"{p}_{tech}", "output_usd_mn": xt[t], "value_added_usd_mn": va_t[t],
-                "gtap_output": s.output[t], "emission_share": s.emission_weights[t],
-                "gas_weight": s.gas_weights.get(tech, 0.0),
-                "ras_iterations": info.get("iterations"), "ras_max_row_error": info.get("max_row_error"),
-            })
-
-    # ---- 3. Assemble ------------------------------------------------------
-    cols: list[np.ndarray] = []
-    for k in keys:
-        j = pos[k]
-        if j in parent_idx:
-            c = parent_idx[j]
-            cols += [new_cols[c][:, t] for t in range(len(shares[c].techs))]
-        else:
-            cols.append(Z1[:, j])
-    Z2 = np.column_stack(cols)
-
-    new_keys, tech_keys = [], {}
-    for kind, ref in order:
-        if kind == "orig":
-            new_keys.append(keys[ref])
-        else:
-            c, t = ref
-            key = f"{parents[c]}_{shares[c].techs[t]}"
-            new_keys.append(key)
-            tech_keys.setdefault(c, []).append(key)
-    x2 = np.array([x[ref] if kind == "orig" else x_tech[ref[0]][ref[1]] for kind, ref in order])
+    x2 = np.zeros(n2)
+    x2[orig_pos] = x[orig_rows]
+    new_keys = [None] * n2
+    tech_keys: dict[str, list[str]] = {}
+    for j, r in zip(orig_rows, orig_pos):
+        new_keys[r] = keys[j]
+    for c in parents:
+        x2[tech_pos[c]] = blocks[c]["x"]
+        tech_keys[c] = [f"{parents[c]}_{t}" for t in shares[c].techs]
+        for r, key in zip(tech_pos[c], tech_keys[c]):
+            new_keys[r] = key
 
     A2 = np.divide(Z2, x2[None, :], out=np.zeros_like(Z2), where=x2[None, :] > 0)
     A_new = pd.DataFrame(A2, index=new_keys, columns=new_keys)
     X_new = pd.Series(x2, index=new_keys, name=X.name)
-    FD_new = pd.DataFrame(F1, index=new_keys, columns=FD.columns)
+    FD_new = pd.DataFrame(F2, index=new_keys, columns=FD.columns)
 
     split = ElectricitySplit(parent_keys=parents, tech_keys=tech_keys, shares=shares, regions=regions)
     LOG.info("Split electricity into GTAP-Power technologies for %d countries (%d -> %d industries).",

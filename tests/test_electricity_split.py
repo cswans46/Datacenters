@@ -77,9 +77,20 @@ def test_split_keeps_table_balanced(gtap):
     Z2 = A2.to_numpy() * X2.to_numpy()[None, :]
     # Row identity everywhere.
     np.testing.assert_allclose(Z2.sum(axis=1) + FD2.sum(axis=1).to_numpy(), X2.to_numpy(), rtol=1e-8)
-    # Technology outputs add up to the parent; value added is non-negative.
-    assert X2[can].sum() == pytest.approx(X["CAN_35"])
-    assert (X2.to_numpy() - Z2.sum(axis=0) > -1e-8).all()
+    # External flows are kept; internal flows are GTAP's, so technology output
+    # is the parent's output less its own purchases, plus the GTAP internal block.
+    Z0 = A.to_numpy() * X.to_numpy()[None, :]
+    i = list(A.index).index("CAN_35")
+    internal = Z2[np.ix_([list(A2.index).index(k) for k in can], [list(A2.index).index(k) for k in can])].sum()
+    assert X2[can].sum() == pytest.approx(X["CAN_35"] - Z0[i, i] + internal)
+    # Value added of the technologies adds up to the parent's; none negative.
+    va2 = X2.to_numpy() - Z2.sum(axis=0)
+    va_can = sum(va2[list(A2.index).index(k)] for k in can)
+    assert va_can == pytest.approx(X["CAN_35"] - Z0[:, i].sum())
+    assert (va2 > -1e-8).all()
+    # Output shares follow GTAP output shares.
+    s = split.shares["CAN"]
+    np.testing.assert_allclose(X2[can].to_numpy() / X2[can].sum(), s.output / s.output.sum(), rtol=1e-8)
     # Purchases of every input by the technologies add up to the parent column.
     Z = A.to_numpy() * X.to_numpy()[None, :]
     orig = pd.DataFrame(Z, index=A.index, columns=A.columns)
@@ -168,5 +179,8 @@ def test_btm_gas_wired_to_gas_generation(model, gtap, tmp_path):
     # Gas plants' supply chain (gas extraction) is now endogenous.
     assert btm.upstream_excl_direct_ghg_tonnes_co2e != pytest.approx(grid.upstream_excl_direct_ghg_tonnes_co2e)
     assert btm.btm_wired_to_gas_generation and not grid.btm_wired_to_gas_generation
+    # The extra gas demand raises the gas share and intensity of the generation mix.
+    assert btm.generation_gas_share_after_pct > btm.generation_gas_share_before_pct
+    assert btm.generation_mix_intensity_after_kg_per_kwh > btm.generation_mix_intensity_before_kg_per_kwh
     assert btm.global_upstream_ghg_tonnes_co2e == pytest.approx(
         btm.direct_ghg_tonnes_co2e + btm.upstream_excl_direct_ghg_tonnes_co2e)

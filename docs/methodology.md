@@ -230,27 +230,34 @@ mapped to ICIO 2025 sectors with the GTAP-to-OECD concordance of the Baltic
 work (Chepeliev, 2023), one-to-many codes weighted by the country's ICIO
 output.
 
-*Sales.* For a domestic purchasing industry $j$ with GTAP sector $g(j)$,
+Every block of the ICIO electricity sector is shared out with the GTAP
+shares of the same block, and one biproportional balance per country
+reconciles them:
 
-$$Z_{tj} = Z_{pj}\,\rho_{t,g(j)}, \qquad
-\rho_{t,g} = \frac{VDFB_{t,g}}{\sum_u VDFB_{u,g}},$$
+* *Output.* The ICIO flows into and out of electricity are kept. Its
+  purchases from itself, $Z_{pp}$, are replaced by the GTAP
+  technology-to-technology block $E$ (mostly generation sold to TnD), which
+  GTAP-Power records separately. With $g = \sum E / \sum_t y_t$ the GTAP
+  share of internal flows in technology output $y_t$,
+  $$x_t = \frac{x_p - Z_{pp}}{1-g}\,\frac{y_t}{\sum_u y_u},$$
+  so technologies keep their GTAP output shares; total output rises by the
+  internal flows only.
+* *Internal block.* $Z_{tu} \propto E_{tu}$, summing to $\sum_t x_t - (x_p - Z_{pp})$.
+* *Sales.* Domestic purchaser $j$: $Z_{tj} \propto Z_{pj}\,\rho_{t,g(j)}$
+  (its GTAP technology mix, VDFB); foreign purchasers and final demand: the
+  purchaser-weighted industry mix.
+* *Inputs.* Input $i$: $Z_{it} \propto Z_{ip}\,w_{it}$, the technologies'
+  GTAP purchases of it (VDFB for domestic, VMFB for imported inputs).
+* *Value added.* $VA_t \propto VA_p\,EVFB_t / \sum_u EVFB_u$ (capital and
+  labour payments).
 
-the purchaser's GTAP technology mix (in practice mostly TnD, which buys
-from the plants). Sales to electricity itself follow the GTAP
-technology-to-technology block $E$ (supplier row sums for the row split).
-Foreign purchasers, final demand and industries without GTAP purchases buy
-the economy-wide mix $\bar\rho_t \propto \sum_j \rho_{t,g(j)} Z_{pj}$.
-Technology output is $x_t = \sum_j Z_{tj} + \sum_k f_{tk}$, so
-$\sum_t x_t = x_p$.
-
-*Costs.* The first-guess cost of input $i$ to technology $t$ is
-$Z_{ip}\,w_{it}$, with $w_{it}$ the technology's GTAP purchases of the
-commodity, $VDFB$ for domestic inputs, $VMFB$ for imported inputs (foreign
-rows), and $E$ for the country's own technologies. Value-added targets use
-GTAP factor shares $s_t = EVFB_t / (VDFB_t + VMFB_t + EVFB_t)$, scaled as
-in section 4c; the $n \times K$ block is then RAS-balanced to the row
-targets $Z_{ip}$ and column targets $x_t - VA_t^*$. Every other cell is
-unchanged, so the table stays balanced.
+The balance holds row and column totals of every technology at $x_t$, every
+purchaser at its original purchases from electricity and every input (and
+value added) at its original sales to electricity; all other ICIO cells are
+unchanged. Electricity traded between two split countries combines both
+splits. If a country does not balance without it, the seeds are blended
+10% with the output shares (the Baltic RAS sensitivity); the blend used is
+in the diagnostics.
 
 *Emissions.* The electricity row of the extension is split by GTAP
 fuel-combustion CO$_2$ by technology (MDF + MMF, `--gtap-power-emissions-gdx`)
@@ -258,9 +265,10 @@ or, by default, by each technology's purchases of COA, OIL, GAS, P_C and GDT.
 Nuclear, hydro, wind and solar therefore have no direct emissions.
 
 *Data centres.* Grid electricity is bought from the technologies in the mix
-of the data-centre column of the split table (mostly TnD). Behind-the-meter
-electricity is bought directly from gas generation, split between GasBL and
-GasP by incumbent GTAP sales of each, instead of being own-account
+of the data-centre column of the split table (mostly TnD). All
+behind-the-meter electricity is bought directly from gas generation, split
+between GasBL and GasP by the data-centre sector's GTAP demand for each
+(CMN), or by incumbent GTAP sales if CMN does not buy both, instead of being own-account
 generation. The gas plants supplying the data centres run at
 $\varepsilon^{gas}$, so on-site emissions are unchanged
 ($\beta\,\alpha\,\Delta G \times 1000 \times \varepsilon^{gas}$, reported as
@@ -275,9 +283,10 @@ Diagnostics: `electricity_split/electricity_split_technologies.csv`
 (output, value added, emission share and gas weight by technology) and
 `electricity_split_regions.csv` (GTAP regions used for each ICIO country).
 
-Limitation: as in the Baltic work, the plants' sales to TnD are scaled to
-the ICIO electricity sector's purchases from itself, so generation output is
-bounded by that intra-sector flow.
+The headline reports the destination's generation mix before and after
+the data-centre demand (gas share of generation output and
+output-weighted intensity), which tests how the additional gas demand
+raises the intensity of the mix.
 
 ## 5. Country-of-origin override (optional)
 
