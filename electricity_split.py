@@ -25,12 +25,13 @@ Sales (rows)
 Costs (columns)
     Domestic inputs are shared by each technology's GTAP purchases of that
     commodity (VDFB), imported inputs by its GTAP imports (VMFB), value added
-    by its GTAP factor payments (EVFB). The new columns are then RAS-balanced
-    so that each input row still adds up to the original ICIO electricity
-    column and each technology's column adds up to its output less value
-    added (value-added targets scaled from GTAP value-added shares, as for the
-    Canadian and Indian data-centre splits). Every other ICIO cell is
-    unchanged, so the table stays balanced.
+    by its GTAP factor payments (EVFB).
+
+Balance
+    The GTAP-share seeds are reconciled with one RAS of the full ICIO
+    (intermediates, final demand and value added, all countries together):
+    every industry's row and column sum to its output, each country's value
+    added to its GDP and each final-demand column to its total.
 
 Emissions
     The ICIO electricity row of the emissions extension is split by GTAP
@@ -422,41 +423,50 @@ def _parent_key(country: str, keys: set[str]) -> Optional[str]:
     return None
 
 
-def _cross_ras(TL, TR, BL, x_tech, row_targets, col_targets, max_iter=20000, tol=1e-9):
+def ras_full_table(P, N, row_targets, col_targets, max_iter=20000, tol=1e-9, label="ICIO"):
     """
-    Biproportional balance of the cross-shaped block of one split sector:
+    Biproportional (RAS) balance of a whole table, negative cells held fixed
+    (the signed routine of cswans46/baltic, ``icio_projection.ras``).
 
-        [ TL  TR ]   TL  K x K   technology -> technology (internal block)
-        [ BL  0  ]   TR  K x m   technology -> other purchasers and final demand
-                     BL  r x K   other inputs and value added -> technology
-
-    Row targets: x_t for the technology rows, row_targets for the input rows.
-    Column targets: x_t for the technology columns, col_targets for the
-    purchasers. Negative cells (e.g. inventory changes) are held fixed.
+    ``P`` is the non-negative part of the seed (dense), ``N`` the negative
+    part (dense or scipy sparse, values <= 0). Finds row and column factors
+    r, s with  r_i (P s)_i + (N 1)_i = u_i  and  s_j (P' r)_j + (1'N)_j = v_j,
+    using matrix-vector products only, so the full ICIO (some 5,000 x 5,500
+    cells) balances in seconds. Returns the factors and convergence info;
+    the balanced positive part is diag(r) P diag(s).
     """
-    TL, TR, BL = (np.asarray(a, dtype=float).copy() for a in (TL, TR, BL))
-    neg_tr, neg_bl = np.minimum(TR, 0.0), np.minimum(BL, 0.0)
-    TR, BL = np.maximum(TR, 0.0), np.maximum(BL, 0.0)
-    xr = x_tech - neg_tr.sum(axis=1)                     # tech row targets (positive part)
-    xc = x_tech - neg_bl.sum(axis=0)                     # tech column targets
-    rt = np.asarray(row_targets, float) - neg_bl.sum(axis=1)
-    ct = np.asarray(col_targets, float) - neg_tr.sum(axis=0)
-    scale = max(1.0, float(np.abs(x_tech).max()))
+    u = np.asarray(row_targets, float) - np.asarray(N.sum(axis=1)).ravel()
+    v = np.asarray(col_targets, float) - np.asarray(N.sum(axis=0)).ravel()
+    u, v = np.maximum(u, 0.0), np.maximum(v, 0.0)
+    if v.sum() > 0:
+        v *= u.sum() / v.sum()
+    r = np.ones(P.shape[0])
+    s = np.ones(P.shape[1])
+    no_row = (u > 0) & (P.sum(axis=1) <= 0)
+    no_col = (v > 0) & (P.sum(axis=0) <= 0)
+    if no_row.any() or no_col.any():
+        LOG.warning("%s: %d rows / %d columns have a target but no seed support.",
+                    label, int(no_row.sum()), int(no_col.sum()))
+    scale = np.maximum(np.abs(u), 1.0), np.maximum(np.abs(v), 1.0)
     err = np.inf
+    it = 0
     for it in range(1, max_iter + 1):
-        r_tech = np.divide(xr, TL.sum(1) + TR.sum(1), out=np.ones_like(xr), where=(TL.sum(1) + TR.sum(1)) > 0)
-        r_in = np.divide(rt, BL.sum(1), out=np.ones_like(rt), where=BL.sum(1) > 0)
-        TL *= r_tech[:, None]; TR *= r_tech[:, None]; BL *= r_in[:, None]
-        c_tech = np.divide(xc, TL.sum(0) + BL.sum(0), out=np.ones_like(xc), where=(TL.sum(0) + BL.sum(0)) > 0)
-        c_out = np.divide(ct, TR.sum(0), out=np.ones_like(ct), where=TR.sum(0) > 0)
-        TL *= c_tech[None, :]; BL *= c_tech[None, :]; TR *= c_out[None, :]
-        err = max(
-            np.abs(TL.sum(1) + TR.sum(1) - xr).max(), np.abs(BL.sum(1) - rt).max(),
-            np.abs(TL.sum(0) + BL.sum(0) - xc).max(), np.abs(TR.sum(0) - ct).max(),
-        )
-        if err < tol * scale:
+        ps = P @ s
+        r = np.divide(u, ps, out=np.ones_like(u), where=ps > 0)
+        pr = P.T @ r
+        s = np.divide(v, pr, out=np.ones_like(v), where=pr > 0)
+        row_err = np.abs(r * (P @ s) - u)
+        row_err[no_row] = 0.0
+        err = float((row_err / scale[0]).max())
+        if err < tol:
             break
-    return TL, TR + neg_tr, BL + neg_bl, {"iterations": it, "max_error": float(err)}
+    col_err = np.abs(s * (P.T @ r) - v)
+    col_err[no_col] = 0.0
+    err = max(err, float((col_err / scale[1]).max()))
+    if err > 1e-6:
+        LOG.warning("%s: RAS did not fully converge after %d iterations (max relative error %.3e).",
+                    label, it, err)
+    return r, s, {"iterations": it, "max_error": err}
 
 
 def split_icio_electricity(
@@ -466,32 +476,46 @@ def split_icio_electricity(
     gtap: GtapPower,
     countries: Optional[Iterable[str]] = None,
     region_overrides: Optional[dict[str, list[str]]] = None,
-    blend: float = 0.0,
+    max_iter: int = 20000,
+    tol: float = 1e-9,
 ):
     """
-    Split <country>_35 into GTAP-Power technologies for every country.
+    Split <country>_35 into GTAP-Power technologies for every country, then
+    balance the whole ICIO at once.
 
-    Every block of the ICIO electricity sector is shared out with the GTAP
-    shares of the same block: output by technology output shares, value
+    Seeds: every block of the ICIO electricity sector is shared out with the
+    GTAP shares of the same block: output by technology output shares, value
     added by factor-payment shares, each intermediate input by the
     technologies' purchases of it (domestic VDFB, imported VMFB), the
     electricity-to-electricity block by the GTAP technology block, and sales
-    by purchasers' technology mix. One biproportional balance per country
-    reconciles the blocks (row and column totals of every technology equal
-    its output; every other ICIO cell unchanged).
+    by purchasers' technology mix. Electricity traded between countries is
+    seeded with the seller's sales mix times the buyer's input mix.
 
-    The ICIO flows into and out of the electricity sector are kept; its
-    purchases from itself are replaced by the GTAP technology-to-technology
-    flows (mostly generation sold to TnD), which GTAP-Power records
-    separately. With g the GTAP share of internal flows in technology
-    output, total technology output is (x_p - Z_pp) / (1 - g), shared by
-    GTAP output shares, so every technology keeps its GTAP size relative to
-    the others.
+    Balance: one RAS of the full table (intermediates, final demand and
+    value added, all countries together):
 
-    ``blend`` mixes the output-share mix into the seeds (as in the RAS
-    sensitivity of cswans46/baltic). If a country's balance does not
-    converge without it, the split is retried with blend = 0.1.
+        [ Z   F ]   rows:    every industry sums to its output x;
+        [ V   0 ]            value added of each country sums to its GDP
+                    columns: every industry sums to its output x;
+                             every final-demand column keeps its total
+
+    Every industry keeps its output (technologies at their GTAP output
+    shares), every country keeps its value added and every final-demand
+    column its total. No cell is pinned: an input row such as gas to
+    electricity can move between the electricity technologies and other
+    buyers, which is what lets GTAP's technology structure and ICIO's
+    totals be reconciled without an ad hoc blend. Negative cells
+    (inventories, net taxes) are held fixed.
+
+    The ICIO flows into and out of the electricity sector are kept in the
+    seeds; its purchases from itself are replaced by the GTAP
+    technology-to-technology flows (mostly generation sold to TnD), which
+    GTAP-Power records separately. With g the GTAP share of internal flows in
+    technology output, total technology output is (x_p - Z_pp) / (1 - g),
+    shared by GTAP output shares.
     """
+    from scipy import sparse
+
     keys = list(A.index)
     key_set = set(keys)
     n = len(keys)
@@ -527,23 +551,18 @@ def split_icio_electricity(
         w = np.asarray(w, float)
         return w / w.sum() if w.sum() > 0 else None
 
-    # ---- 1. One cross-shaped balance per country -------------------------
-    blocks = {}
-    diagnostics = []
-    def build(c, p, blend, max_iter=20000):
+    # ---- 1. GTAP-share seeds for each country's electricity block --------
+    def seed(c, p):
         s, i = shares[c], pos[p]
         kk = len(s.techs)
         out_share = s.output / s.output.sum()
         E = s.elec_block
         g = min(E.sum() / s.output.sum(), 0.95) if E.sum() > 0 else Z[i, i] / x[i]
-        x_t = (x[i] - Z[i, i]) / (1.0 - g) * out_share           # GTAP output shares
-
+        x_t = (x[i] - Z[i, i]) / (1.0 - g) * out_share
         other = np.array([j for j in range(n) if j != i])
-        # Internal block: GTAP technology-to-technology purchases.
         internal = x_t.sum() - (x[i] - Z[i, i])
         TL = (E / E.sum() if E.sum() > 0 else np.outer(out_share, out_share)) * internal
 
-        # Sales: purchasers' GTAP technology mix; others buy the industry mix.
         R = np.zeros((kk, n))
         mix = np.zeros(kk)
         for j in other:
@@ -558,18 +577,14 @@ def split_icio_electricity(
         for j in other:
             if not R[:, j].any():
                 R[:, j] = mix
-        R = (1.0 - blend) * R + blend * out_share[:, None]
-        fd_mix = (1.0 - blend) * mix + blend * out_share
-        TR = np.hstack([R[:, other] * Z[i, other][None, :], fd_mix[:, None] * F[i, :][None, :]])
-        col_targets = np.concatenate([Z[i, other], F[i, :]])
+        TR = R[:, other] * Z[i, other][None, :]
+        TF = mix[:, None] * F[i, :][None, :]
 
-        # Inputs: each input shared by the technologies' GTAP purchases of it;
-        # value added by GTAP factor payments.
         tot = sum(s.dom_inputs.values(), np.zeros(kk)) + sum(s.imp_inputs.values(), np.zeros(kk))
         fallback = normalise(tot)
         if fallback is None:
             fallback = out_share
-        BL = np.zeros((len(other) + 1, kk))
+        BL = np.zeros((len(other), kk))
         for r, j in enumerate(other):
             if Z[j, i] == 0:
                 continue
@@ -579,47 +594,14 @@ def split_icio_electricity(
                 w = normalise(s.imp_inputs.get(sector_of[j], np.zeros(kk)))
                 if w is None:
                     w = normalise(s.dom_inputs.get(sector_of[j], np.zeros(kk)))
-            w = w if w is not None else fallback
-            BL[r] = Z[j, i] * ((1.0 - blend) * w + blend * out_share)
+            BL[r] = Z[j, i] * (w if w is not None else fallback)
         factor = normalise(s.factor)
-        factor = factor if factor is not None else out_share
-        BL[-1] = va[i] * ((1.0 - blend) * factor + blend * out_share)
-        row_targets = np.concatenate([Z[other, i], [va[i]]])
+        VA = va[i] * (factor if factor is not None else out_share)
+        return {"other": other, "TL": TL, "TR": TR, "TF": TF, "BL": BL, "VA": VA, "x": x_t}
 
-        TL = (1.0 - blend) * TL + blend * np.outer(out_share, out_share) * internal
-        TL, TR, BL, info = _cross_ras(TL, TR, BL, x_t, row_targets, col_targets, max_iter=max_iter)
-        return {"other": other, "TL": TL, "TR": TR, "BL": BL, "x": x_t}, info
+    blocks = {c: seed(c, p) for c, p in parents.items()}
 
-    for c, p in parents.items():
-        s, i = shares[c], pos[p]
-        kk = len(s.techs)
-        used_blend = blend
-        block, info = build(c, p, blend, max_iter=3000 if blend < 0.1 else 20000)
-        if info["max_error"] > 1e-6 * max(1.0, x[i]) and blend < 0.1:
-            used_blend = 0.1
-            block, info = build(c, p, used_blend)
-            LOG.info("%s electricity split: balanced with blend %.2f.", c, used_blend)
-        if info["max_error"] > 1e-6 * max(1.0, x[i]):
-            LOG.warning("%s electricity split: balance error %.3e after %d iterations",
-                        c, info["max_error"], info["iterations"])
-        blocks[c] = block
-        x_t, BL = block["x"], block["BL"]
-        out_share = s.output / s.output.sum()
-        gtap_va_share = np.divide(s.factor, s.output, out=np.zeros(kk), where=s.output > 0)
-        for t, tech in enumerate(s.techs):
-            diagnostics.append({
-                "country": c, "gtap_regions": " ".join(regions.get(c, [])), "technology": tech,
-                "io_key": f"{p}_{tech}", "output_usd_mn": x_t[t], "output_share": out_share[t],
-                "value_added_usd_mn": BL[-1, t],
-                "value_added_share_of_output": BL[-1, t] / x_t[t] if x_t[t] else np.nan,
-                "gtap_value_added_share_of_output": gtap_va_share[t],
-                "gtap_output": s.output[t], "emission_share": s.emission_weights[t],
-                "gas_weight": s.gas_weights.get(tech, 0.0),
-                "ras_iterations": info["iterations"], "ras_max_error": info["max_error"],
-                "blend": used_blend,
-            })
-
-    # ---- 2. Assemble ------------------------------------------------------
+    # ---- 2. Assemble the seed table ---------------------------------------
     order: list[tuple[str, object]] = []
     for k in keys:
         i = pos[k]
@@ -629,36 +611,31 @@ def split_icio_electricity(
         else:
             order.append(("orig", i))
     n2 = len(order)
-    new_index = {}
-    for r, (kind, ref) in enumerate(order):
-        new_index[(kind, ref if kind == "orig" else tuple(ref))] = r
+    new_index = {(kind, ref): r for r, (kind, ref) in enumerate(order)}
     orig_rows = [ref for kind, ref in order if kind == "orig"]
     orig_pos = np.array([new_index[("orig", j)] for j in orig_rows])
+    tech_pos = {c: np.array([new_index[("tech", (c, t))] for t in range(len(shares[c].techs))])
+                for c in parents}
 
     Z2 = np.zeros((n2, n2))
     F2 = np.zeros((n2, nf))
+    va2 = np.zeros(n2)
+    x2 = np.zeros(n2)
     Z2[np.ix_(orig_pos, orig_pos)] = Z[np.ix_(orig_rows, orig_rows)]
     F2[orig_pos] = F[orig_rows]
-
-    tech_pos = {c: np.array([new_index[("tech", (c, t))] for t in range(len(shares[c].techs))])
-                for c in parents}
-    # Positions in the split table of each country's "other" index.
+    va2[orig_pos] = va[orig_rows]
+    x2[orig_pos] = x[orig_rows]
     for c, b in blocks.items():
         tp = tech_pos[c]
-        other = b["other"]
         Z2[np.ix_(tp, tp)] = b["TL"]
-        TR_z, TR_f = b["TR"][:, :len(other)], b["TR"][:, len(other):]
-        F2[tp] = TR_f
-        for col_k, j in enumerate(other):
+        F2[tp] = b["TF"]
+        va2[tp] = b["VA"]
+        x2[tp] = b["x"]
+        for k, j in enumerate(b["other"]):
             if j in parent_idx:
                 continue                                 # cross-country electricity: below
-            Z2[tp, new_index[("orig", j)]] = TR_z[:, col_k]
-        for row_k, j in enumerate(other):
-            if j in parent_idx:
-                continue
-            Z2[new_index[("orig", j)], tp] = b["BL"][row_k]
-    # Electricity sold by one split country to another: combine both splits
-    # (outer product over the original cell keeps both margins).
+            Z2[tp, new_index[("orig", j)]] = b["TR"][:, k]
+            Z2[new_index[("orig", j)], tp] = b["BL"][k]
     for c, b in blocks.items():
         other_c = {j: k for k, j in enumerate(b["other"])}
         for d, bd in blocks.items():
@@ -667,22 +644,75 @@ def split_icio_electricity(
             cell = Z[pos[parents[c]], pos[parents[d]]]
             if cell == 0:
                 continue
-            sales = b["TR"][:, other_c[pos[parents[d]]]]                     # c techs -> d parent
+            sales = b["TR"][:, other_c[pos[parents[d]]]]
             other_d = {j: k for k, j in enumerate(bd["other"])}
-            inputs = bd["BL"][other_d[pos[parents[c]]]]                        # c parent -> d techs
+            inputs = bd["BL"][other_d[pos[parents[c]]]]
             Z2[np.ix_(tech_pos[c], tech_pos[d])] = np.outer(sales, inputs) / cell
 
-    x2 = np.zeros(n2)
-    x2[orig_pos] = x[orig_rows]
+    # ---- 3. One RAS of the full table ------------------------------------
+    col_country = np.empty(n2, dtype=object)
+    for r, (kind, ref) in enumerate(order):
+        col_country[r] = country_of[ref] if kind == "orig" else ref[0]
+    country_list = list(dict.fromkeys(col_country))
+    cidx = {c: k for k, c in enumerate(country_list)}
+    nc = len(country_list)
+    V = np.zeros((nc, n2))
+    V[[cidx[c] for c in col_country], np.arange(n2)] = va2
+
+    seed_full = np.block([[Z2, F2], [V, np.zeros((nc, nf))]])
+    row_t = np.concatenate([x2, V.sum(axis=1)])
+    col_t = np.concatenate([x2, F2.sum(axis=0)])
+    gap = row_t.sum() - col_t.sum()
+    if abs(gap) > 1e-6 * max(1.0, abs(row_t.sum())):
+        LOG.warning("ICIO totals differ by %.4g (value added vs final demand); "
+                    "final-demand targets scaled to match.", gap)
+    N = sparse.csr_matrix(np.minimum(seed_full, 0.0))
+    P = np.maximum(seed_full, 0.0)
+    del seed_full
+    rr, ss, info = ras_full_table(P, N, row_t, col_t, max_iter=max_iter, tol=tol, label="Full ICIO")
+    P *= rr[:, None]
+    P *= ss[None, :]
+    balanced = P + N.toarray()
+    del P
+    LOG.info("Full-table RAS: %d iterations, max relative error %.3e.", info["iterations"], info["max_error"])
+
+    Z_seed_orig = Z2[np.ix_(orig_pos, orig_pos)]
+    Z2 = balanced[:n2, :n2]
+    F2 = balanced[:n2, n2:]
+    va2 = balanced[n2:, :n2].sum(axis=0)
+    moved = np.abs(Z2[np.ix_(orig_pos, orig_pos)] - Z_seed_orig).sum() / max(np.abs(Z_seed_orig).sum(), 1e-12)
+    LOG.info("Full-table RAS moved %.3f%% of the original intermediate flows.", 100 * moved)
+
+    # ---- 4. Outputs and diagnostics --------------------------------------
     new_keys = [None] * n2
     tech_keys: dict[str, list[str]] = {}
     for j, r in zip(orig_rows, orig_pos):
         new_keys[r] = keys[j]
     for c in parents:
-        x2[tech_pos[c]] = blocks[c]["x"]
         tech_keys[c] = [f"{parents[c]}_{t}" for t in shares[c].techs]
         for r, key in zip(tech_pos[c], tech_keys[c]):
             new_keys[r] = key
+
+    diagnostics = []
+    for c in parents:
+        s, tp = shares[c], tech_pos[c]
+        kk = len(s.techs)
+        out_share = s.output / s.output.sum()
+        gtap_va_share = np.divide(s.factor, s.output, out=np.zeros(kk), where=s.output > 0)
+        for t, tech in enumerate(s.techs):
+            r = tp[t]
+            diagnostics.append({
+                "country": c, "gtap_regions": " ".join(regions.get(c, [])), "technology": tech,
+                "io_key": tech_keys[c][t], "output_usd_mn": x2[r], "output_share": out_share[t],
+                "value_added_usd_mn": va2[r],
+                "value_added_share_of_output": va2[r] / x2[r] if x2[r] else np.nan,
+                "gtap_value_added_share_of_output": gtap_va_share[t],
+                "seed_value_added_usd_mn": blocks[c]["VA"][t],
+                "gtap_output": s.output[t], "emission_share": s.emission_weights[t],
+                "gas_weight": s.gas_weights.get(tech, 0.0),
+                "ras_iterations": info["iterations"], "ras_max_error": info["max_error"],
+                "original_flows_moved_pct": 100 * moved,
+            })
 
     A2 = np.divide(Z2, x2[None, :], out=np.zeros_like(Z2), where=x2[None, :] > 0)
     A_new = pd.DataFrame(A2, index=new_keys, columns=new_keys)

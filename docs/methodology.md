@@ -230,9 +230,10 @@ mapped to ICIO 2025 sectors with the GTAP-to-OECD concordance of the Baltic
 work (Chepeliev, 2023), one-to-many codes weighted by the country's ICIO
 output.
 
-Every block of the ICIO electricity sector is shared out with the GTAP
-shares of the same block, and one biproportional balance per country
-reconciles them:
+Every block of the ICIO electricity sector is seeded with the GTAP shares
+of the same block, and one biproportional balance of the full ICIO (all
+countries, intermediates, final demand and value added together) reconciles
+them:
 
 * *Output.* The ICIO flows into and out of electricity are kept. Its
   purchases from itself, $Z_{pp}$, are replaced by the GTAP
@@ -251,13 +252,20 @@ reconciles them:
 * *Value added.* $VA_t \propto VA_p\,EVFB_t / \sum_u EVFB_u$ (capital and
   labour payments).
 
-The balance holds row and column totals of every technology at $x_t$, every
-purchaser at its original purchases from electricity and every input (and
-value added) at its original sales to electricity; all other ICIO cells are
-unchanged. Electricity traded between two split countries combines both
-splits. If a country does not balance without it, the seeds are blended
-10% with the output shares (the Baltic RAS sensitivity); the blend used is
-in the diagnostics.
+Electricity traded between two split countries is seeded with the seller's
+sales mix times the buyer's input mix. The balance is then one RAS of the
+whole table
+$$\begin{bmatrix} Z & F \\ V & 0 \end{bmatrix},$$
+with $V$ one value-added row per country. Targets: every industry's row and
+column sum to its output (original output for unsplit industries, $x_t$ for
+the technologies), each country's value added sums to its original GDP and
+every final-demand column keeps its original total. No cell is pinned, so an
+input such as gas sold to electricity can shift between the technologies and
+other buyers; this is what reconciles GTAP's technology structure with ICIO's
+totals. Negative cells (inventories, net taxes) are held fixed. The share of
+original intermediate flows moved by the balance is in the diagnostics
+(`original_flows_moved_pct`), with each technology's value-added share next
+to its GTAP share.
 
 *Emissions.* The electricity row of the extension is split by GTAP
 fuel-combustion CO$_2$ by technology (MDF + MMF, `--gtap-power-emissions-gdx`)
@@ -673,6 +681,11 @@ in the build year, reported separately in
 9. Monetary values in 2022 USD; no price effects or substitution.
 
 ## 18. Change log (methodology fixes, November 2026)
+
+* Electricity split: the per-country balances (and the 10% output-share
+  fallback blend) are replaced by one RAS of the full ICIO table, so GTAP
+  shares are reconciled with ICIO totals across all countries and blocks at
+  once.
 
 | Issue in the previous version | Fix | Effect on results |
 |---|---|---|
